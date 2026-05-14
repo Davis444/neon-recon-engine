@@ -1,0 +1,6 @@
+FastAPI
+uvicorn
+httpx
+pydantic
+beautifulsoup4
+lxml
