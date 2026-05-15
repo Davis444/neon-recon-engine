@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import json
 import re
 import time
 import traceback
@@ -11,6 +10,20 @@ from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
 
 from app.services.url import normalize_url
+
+
+# ==========================================
+# CONFIG
+# ==========================================
+
+HEADLESS = False
+
+SLOW_MO = 50
+
+KEEP_BROWSER_OPEN = False
+
+MAX_REQUESTS = 500
+MAX_RESPONSES = 500
 
 
 TECH_SIGNATURES = {
@@ -36,17 +49,62 @@ SECURITY_HEADERS = [
 ]
 
 
+# ==========================================
+# MANUAL LOGIN WAIT
+# ==========================================
+
+async def wait_for_manual_login():
+
+    print("\n" + "=" * 60)
+    print("MANUAL LOGIN MODE")
+    print("=" * 60)
+
+    print("\nBrowser is waiting for authentication.")
+
+    print("""
+Instructions:
+
+1. Log into the website manually
+2. Complete MFA / CAPTCHA if needed
+3. Navigate to the desired authenticated page
+4. Return to this terminal
+5. Press ENTER to begin scraping
+""")
+
+    loop = asyncio.get_event_loop()
+
+    await loop.run_in_executor(
+        None,
+        input,
+        "Press ENTER when ready to scrape..."
+    )
+
+    print("\nLogin confirmed.")
+    print("Beginning authenticated scrape...\n")
+
+
+# ==========================================
+# MAIN PROCESSOR
+# ==========================================
+
 async def process_urls(urls: list[str]):
+
     sem = asyncio.Semaphore(3)
 
     async def runner(url):
+
         async with sem:
             return await process_url(url)
 
     return await asyncio.gather(*(runner(u) for u in urls))
 
 
+# ==========================================
+# SINGLE URL PROCESSOR
+# ==========================================
+
 async def process_url(url: str):
+
     url = normalize_url(url)
 
     requests = []
@@ -66,13 +124,22 @@ async def process_url(url: str):
 
     start = time.time()
 
+    browser = None
+
     try:
 
         async with async_playwright() as p:
 
+            # ==========================================
+            # LAUNCH BROWSER
+            # ==========================================
+
             browser = await p.chromium.launch(
-                headless=False,
-                slow_mo=50
+                headless=HEADLESS,
+                slow_mo=SLOW_MO,
+                args=[
+                    "--start-maximized"
+                ]
             )
 
             context = await browser.new_context(
@@ -82,9 +149,9 @@ async def process_url(url: str):
 
             page = await context.new_page()
 
-            # ---------------------------
+            # ==========================================
             # REQUEST INTERCEPTION
-            # ---------------------------
+            # ==========================================
 
             async def on_request(req):
 
@@ -101,7 +168,7 @@ async def process_url(url: str):
                     for k in query.keys():
                         parameters.add(k)
 
-                    requests.append({
+                    request_data = {
                         "id": request_id,
                         "url": req.url,
                         "method": req.method,
@@ -110,7 +177,10 @@ async def process_url(url: str):
                         "path": parsed.path,
                         "query": query,
                         "headers": dict(req.headers),
-                    })
+                    }
+
+                    if len(requests) < MAX_REQUESTS:
+                        requests.append(request_data)
 
                     endpoints.add(
                         f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
@@ -120,7 +190,7 @@ async def process_url(url: str):
                         js_files.add(req.url)
 
                 except Exception as e:
-                    print("request error", e)
+                    print("request error:", e)
 
             async def on_response(res):
 
@@ -128,18 +198,22 @@ async def process_url(url: str):
 
                     headers = dict(res.headers)
 
-                    responses.append({
+                    response_data = {
                         "url": res.url,
                         "status": res.status,
                         "headers": headers,
-                    })
+                    }
+
+                    if len(responses) < MAX_RESPONSES:
+                        responses.append(response_data)
 
                     for h in SECURITY_HEADERS:
+
                         if h in headers:
                             security_headers[h] = headers[h]
 
                 except Exception as e:
-                    print("response error", e)
+                    print("response error:", e)
 
             page.on(
                 "request",
@@ -151,35 +225,65 @@ async def process_url(url: str):
                 lambda res: asyncio.create_task(on_response(res))
             )
 
-            # ---------------------------
-            # NAVIGATION
-            # ---------------------------
+            # ==========================================
+            # NAVIGATE
+            # ==========================================
+
+            print(f"\nOpening: {url}")
 
             await page.goto(
                 url,
-                wait_until="networkidle",
+                wait_until="domcontentloaded",
                 timeout=90000
             )
 
+            # ==========================================
+            # MANUAL LOGIN
+            # ==========================================
+
+            await wait_for_manual_login()
+
+            # ==========================================
+            # WAIT FOR POST-LOGIN NETWORK
+            # ==========================================
+
+            try:
+
+                await page.wait_for_load_state(
+                    "networkidle",
+                    timeout=15000
+                )
+
+            except:
+                pass
+
+            # ==========================================
+            # AUTO SCROLL
+            # ==========================================
+
             await auto_scroll(page)
+
+            # ==========================================
+            # COLLECT PAGE DATA
+            # ==========================================
 
             html = await page.content()
 
             try:
                 text = await page.inner_text("body")
             except:
-                pass
+                text = ""
 
             try:
                 title = await page.title()
             except:
-                pass
+                title = ""
 
             cookies = await context.cookies()
 
-            # ---------------------------
+            # ==========================================
             # HTML ANALYSIS
-            # ---------------------------
+            # ==========================================
 
             soup = BeautifulSoup(html, "lxml")
 
@@ -198,7 +302,9 @@ async def process_url(url: str):
             for match in endpoint_matches:
                 endpoints.add(match)
 
-            # secrets
+            # ==========================================
+            # SECRET DETECTION
+            # ==========================================
 
             secret_patterns = [
                 r"sk_live_[0-9a-zA-Z]+",
@@ -215,61 +321,81 @@ async def process_url(url: str):
                 for m in matches:
                     secrets.add(str(m))
 
+            duration = round(time.time() - start, 2)
+
+            technologies = detect_technologies(html)
+
+            result = {
+                "url": url,
+                "title": title,
+                "overview": build_overview(url, technologies),
+
+                "technologies": technologies,
+
+                "endpoints": sorted(list(endpoints))[:300],
+
+                "javascript": sorted(list(js_files))[:200],
+
+                "keywords": extract_keywords(text),
+
+                "parameters": sorted(list(parameters)),
+
+                "cookies": cookies[:100],
+
+                "requests": requests,
+
+                "responses": responses,
+
+                "security_headers": security_headers,
+
+                "missing_security_headers": [
+                    h for h in SECURITY_HEADERS
+                    if h not in security_headers
+                ],
+
+                "secrets": list(secrets),
+
+                "status_codes": summarize_status_codes(responses),
+
+                "site_map": build_site_map(endpoints),
+
+                "duration": duration,
+
+                "risk": calculate_risk(
+                    endpoints,
+                    requests,
+                    secrets,
+                    security_headers
+                ),
+
+                "error": None
+            }
+
+            # ==========================================
+            # KEEP BROWSER OPEN (OPTIONAL)
+            # ==========================================
+
+            if KEEP_BROWSER_OPEN:
+
+                print("\nBrowser left open.")
+                print("Close it manually when finished.\n")
+
+                while True:
+                    await asyncio.sleep(3600)
+
             await browser.close()
 
-        duration = round(time.time() - start, 2)
-
-        technologies = detect_technologies(html)
-
-        return {
-            "url": url,
-            "title": title,
-            "overview": build_overview(url, technologies),
-
-            "technologies": technologies,
-
-            "endpoints": sorted(list(endpoints))[:300],
-
-            "javascript": sorted(list(js_files))[:200],
-
-            "keywords": extract_keywords(text),
-
-            "parameters": sorted(list(parameters)),
-
-            "cookies": cookies[:100],
-
-            "requests": requests[:500],
-
-            "responses": responses[:500],
-
-            "security_headers": security_headers,
-
-            "missing_security_headers": [
-                h for h in SECURITY_HEADERS
-                if h not in security_headers
-            ],
-
-            "secrets": list(secrets),
-
-            "status_codes": summarize_status_codes(responses),
-
-            "site_map": build_site_map(endpoints),
-
-            "duration": duration,
-
-            "risk": calculate_risk(
-                endpoints,
-                requests,
-                secrets,
-                security_headers
-            ),
-
-            "error": None
-        }
+            return result
 
     except Exception as e:
 
         traceback.print_exc()
+
+        if browser:
+            try:
+                await browser.close()
+            except:
+                pass
 
         return {
             "url": url,
@@ -293,15 +419,20 @@ async def process_url(url: str):
         }
 
 
+# ==========================================
+# AUTO SCROLL
+# ==========================================
+
 async def auto_scroll(page):
 
     await page.evaluate("""
         async () => {
+
             await new Promise((resolve) => {
 
                 let total = 0;
 
-                const distance = 400;
+                const distance = 500;
 
                 const timer = setInterval(() => {
 
@@ -317,14 +448,19 @@ async def auto_scroll(page):
 
                     }
 
-                }, 250);
+                }, 200);
 
             });
+
         }
     """)
 
-    await page.wait_for_timeout(3000)
+    await page.wait_for_timeout(2500)
 
+
+# ==========================================
+# STATUS CODE SUMMARY
+# ==========================================
 
 def summarize_status_codes(responses):
 
@@ -338,6 +474,10 @@ def summarize_status_codes(responses):
 
     return result
 
+
+# ==========================================
+# SITE MAP BUILDER
+# ==========================================
 
 def build_site_map(endpoints):
 
@@ -366,6 +506,10 @@ def build_site_map(endpoints):
     return tree
 
 
+# ==========================================
+# TECH DETECTION
+# ==========================================
+
 def detect_technologies(html):
 
     h = html.lower()
@@ -380,6 +524,10 @@ def detect_technologies(html):
     return found
 
 
+# ==========================================
+# KEYWORD EXTRACTION
+# ==========================================
+
 def extract_keywords(text):
 
     words = re.findall(r"\b[a-zA-Z]{5,}\b", text.lower())
@@ -389,6 +537,10 @@ def extract_keywords(text):
         in Counter(words).most_common(20)
     ]
 
+
+# ==========================================
+# RISK SCORING
+# ==========================================
 
 def calculate_risk(
     endpoints,
@@ -400,6 +552,7 @@ def calculate_risk(
     score = 0
 
     score += len(endpoints)
+
     score += len(requests) // 2
 
     if secrets:
@@ -417,6 +570,10 @@ def calculate_risk(
 
     return "LOW"
 
+
+# ==========================================
+# OVERVIEW
+# ==========================================
 
 def build_overview(url, tech):
 
